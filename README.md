@@ -1,64 +1,19 @@
-# @ai-native-solutions/fallcast-sdk
+# fallcast-sdk
 
-Federated signed broadcast primitive. Signed posts, timeline, subscriptions, likes, replies, threads, tombstones. Server-optional — bring your own signer and gossip transport.
+**FallCast · federated signed broadcast** — sovereign SDK extracted from `fallcast/index.html`.
 
 ## Install
-
 ```bash
 npm install @ai-native-solutions/fallcast-sdk
 ```
 
-## Quickstart
-
+## Use
 ```js
-import FallCast from '@ai-native-solutions/fallcast-sdk';
-
-const cast = new FallCast();
-await cast.ready();
-
-const p = await cast.post('hello mesh');
-const feed = await cast.timeline();
-console.log(feed);
+import * as fallcast from '@ai-native-solutions/fallcast-sdk';
 ```
 
-## Bring your own signer / gossip
+- Playground: https://sjgant80-hub.github.io/fallcast-sdk/
+- MCP wrapper: [`@ai-native-solutions/fallcast-mcp`](https://github.com/sjgant80-hub/fallcast-mcp)
+- HTTP API: [`@ai-native-solutions/fallcast-api`](https://github.com/sjgant80-hub/fallcast-api)
 
-Any object matching the FallID / FallLink shape works:
-
-```js
-const cast = new FallCast({
-  fallidInstance: {
-    async did() { return 'did:key:z...'; },
-    async sign(msg) { return '...'; },
-    async verify(msg, sig, did) { return true; }
-  },
-  falllinkInstance: {
-    on(name, fn) { /* ... */ },
-    broadcast(name, payload) { /* ... */ },
-    connected: true
-  }
-});
-```
-
-## API
-
-| Method | Purpose |
-|---|---|
-| `post(text, { replyTo? })` | Sign and broadcast a post |
-| `reply(parentId, text)` | Reply to a post |
-| `delete(id)` | Tombstone your own post |
-| `timeline({ limit, includeReplies })` | Get the feed |
-| `thread(rootId)` | Get a post and its replies |
-| `subscribe(did)` / `unsubscribe(did)` / `subscriptions()` | Follow list |
-| `like(postId)` / `likes(postId)` / `likesFor(postId)` | Likes |
-| `onChange(fn)` | Subscribe to `incoming` / `incoming-like` / `tomb` events |
-
-Max post size: 4096 chars. Every post carries `id`, `authorDid`, `text`, `timestamp`, `replyTo`, `sig`.
-
-## Playground
-
-Open `docs/index.html` locally or visit the Pages deploy for a live playground.
-
-## License
-
-MIT — AI-Native Solutions.
+MIT · AI-Native Solutions

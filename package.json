@@ -1,22 +1,24 @@
 {
   "name": "@ai-native-solutions/fallcast-sdk",
   "version": "1.0.0",
-  "description": "FallCast SDK — federated signed broadcast primitive. Signed posts, timeline, subscriptions, likes, replies, tombstones. Server-optional.",
+  "description": "fallcast SDK · sovereign single-file library extracted from fallcast/index.html",
   "type": "module",
   "main": "src/index.js",
-  "exports": {
-    ".": "./src/index.js"
+  "types": "src/index.d.ts",
+  "files": ["src", "docs", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/",
+    "smoke": "node examples/smoke.js"
   },
-  "files": ["src", "README.md", "LICENSE"],
-  "keywords": ["fallcast", "federated", "signed", "broadcast", "did", "sovereign", "timeline", "gossip", "mesh"],
+  "keywords": ["fallcast", "sdk", "sovereign", "ai-native-solutions"],
   "author": "AI-Native Solutions",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sjgant80-hub/fallcast-sdk.git"
+    "url": "https://github.com/sjgant80-hub/fallcast-sdk.git"
   },
   "homepage": "https://sjgant80-hub.github.io/fallcast-sdk/",
-  "engines": {
-    "node": ">=18"
+  "publishConfig": {
+    "access": "public"
   }
 }

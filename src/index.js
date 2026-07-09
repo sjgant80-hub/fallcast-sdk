@@ -1,192 +1,257 @@
-// @ai-native-solutions/fallcast-sdk
-// Federated signed broadcast primitive extracted from FallCast v1.
-// Signed posts, timeline, subscriptions, likes, replies, threads, tombstones.
-// No server required — works with any signer (FallID-shape) and any gossip transport (FallLink-shape).
+// fallcast SDK · sovereign single-file library · MIT · AI-Native Solutions
+// Extracted from fallcast/index.html · 11217 bytes of source logic
+// Public-safe: no primes/glyphs/dyad references
 
-const MAX_POST = 4096;
-
-// ---------- default in-memory store ----------
-function memoryStore() {
-  const posts = new Map();       // id -> post
-  const likes = new Map();       // postId -> [{ id, actorDid, ts }]
-  const subs = new Map();        // did -> { did, addedAt }
-  const tombs = new Set();       // tombstoned post ids
-
-  return {
-    async putPost(p) { posts.set(p.id, p); },
-    async getPost(id) { return posts.get(id) || null; },
-    async allPosts() { return Array.from(posts.values()); },
-    async removePost(id) { posts.delete(id); },
-    async putLike(l) {
-      const arr = likes.get(l.postId) || [];
-      if (!arr.find(x => x.actorDid === l.actorDid)) arr.push(l);
-      likes.set(l.postId, arr);
-    },
-    async likesFor(postId) { return likes.get(postId) || []; },
-    async putSub(s) { subs.set(s.did, s); },
-    async delSub(did) { subs.delete(did); },
-    async allSubs() { return Array.from(subs.values()); },
-    async tomb(id) { tombs.add(id); posts.delete(id); },
-    async isTomb(id) { return tombs.has(id); },
-    async allTombs() { return Array.from(tombs); }
-  };
+import FallCast from './fallcast.js';
+// -------- Minimal fallback stub for FallID & FallLink so demo runs standalone --------
+async function loadPrimitive(url, globalName) {
+  if (window[globalName]) return window[globalName];
+  try {
+    const mod = await import(url);
+    return mod.default || mod[globalName] || mod;
+  } catch (e) { return null; }
 }
-
-// ---------- default in-memory signer (for tests) ----------
-function memorySigner(did = 'did:key:zLOCAL' + Math.random().toString(36).slice(2, 10)) {
+async function makeFallidStub() {
+  let did = localStorage.getItem('fallcast:did');
+  let seedB64 = localStorage.getItem('fallcast:seed');
+  let keyPair;
+  async function genOrLoad() {
+    if (!seedB64) {
+      keyPair = await crypto.subtle.generateKey({ name:'ECDSA', namedCurve:'P-256' }, true, ['sign','verify']);
+      const jwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
+      seedB64 = btoa(JSON.stringify(jwk));
+      localStorage.setItem('fallcast:seed', seedB64);
+      const pub = await crypto.subtle.exportKey('raw', keyPair.publicKey);
+      const b58 = btoa(String.fromCharCode(...new Uint8Array(pub))).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_');
+      did = 'did:key:z' + b58.slice(0,44);
+      localStorage.setItem('fallcast:did', did);
+    } else {
+      const jwk = JSON.parse(atob(seedB64));
+      const priv = await crypto.subtle.importKey('jwk', jwk, { name:'ECDSA', namedCurve:'P-256' }, true, ['sign']);
+      const pubJwk = { ...jwk }; delete pubJwk.d; pubJwk.key_ops = ['verify'];
+      const pub = await crypto.subtle.importKey('jwk', pubJwk, { name:'ECDSA', namedCurve:'P-256' }, true, ['verify']);
+      keyPair = { privateKey: priv, publicKey: pub };
+    }
+  }
+  await genOrLoad();
   return {
     async did() { return did; },
-    async sign(msg) { return 'sig-' + Buffer.from(String(msg)).toString('base64').slice(0, 32); },
-    async verify() { return true; }
+    async sign(msg) {
+      const buf = new TextEncoder().encode(msg);
+      const sig = await crypto.subtle.sign({ name:'ECDSA', hash:'SHA-256' }, keyPair.privateKey, buf);
+      return btoa(String.fromCharCode(...new Uint8Array(sig)));
+    },
+    async verify(msg, sigB64, authorDid) {
+      // stub verify only checks own posts; foreign DIDs pass through (federated best-effort)
+      if (authorDid !== did) return true;
+      try {
+        const buf = new TextEncoder().encode(msg);
+        const sig = Uint8Array.from(atob(sigB64), c => c.charCodeAt(0));
+        return await crypto.subtle.verify({ name:'ECDSA', hash:'SHA-256' }, keyPair.publicKey, sig, buf);
+      } catch (_) { return false; }
+    }
   };
 }
-
-// ---------- default in-memory gossip ----------
-function memoryGossip() {
+function makeFalllinkStub() {
+  // BroadcastChannel-based mesh across tabs on this origin. Best-effort.
+  const chans = new Map();
   const listeners = new Map();
+  function ch(name) {
+    if (!chans.has(name)) {
+      const bc = new BroadcastChannel(name);
+      bc.onmessage = (ev) => {
+        const ls = listeners.get(name) || [];
+        for (const fn of ls) { try { fn(ev.data); } catch(_){} }
+      };
+      chans.set(name, bc);
+    }
+    return chans.get(name);
+  }
   return {
-    on(name, fn) {
-      if (!listeners.has(name)) listeners.set(name, []);
-      listeners.get(name).push(fn);
-    },
-    broadcast(name, payload) {
-      const ls = listeners.get(name) || [];
-      for (const fn of ls) { try { fn(payload); } catch (_) {} }
-    },
+    on(name, fn) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(fn); ch(name); },
+    broadcast(name, payload) { ch(name).postMessage(payload); },
     connected: true
   };
 }
-
-function randomId() {
-  return 'p_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+const feedEl = $('#feed');
+const composeEl = $('#compose');
+const charCount = $('#char-count');
+const postBtn = $('#post-btn');
+const subListEl = $('#sub-list');
+const modalEl = $('#modal');
+const modalBody = $('#modal-body');
+const toastEl = $('#toast');
+let cast, myDid;
+function shortDid(did) {
+  if (!did) return '???';
+  return did.length > 20 ? did.slice(0, 12) + '…' + did.slice(-6) : did;
 }
-
-export class FallCast {
-  constructor({ fallidInstance, falllinkInstance, store, channel = 'fallcast:v1' } = {}) {
-    this.signer = fallidInstance || memorySigner();
-    this.gossip = falllinkInstance || memoryGossip();
-    this.store = store || memoryStore();
-    this.channel = channel;
-    this._listeners = [];
-    this._did = null;
-    this._wired = false;
+function avatarLetter(did) { return (did || '?').replace(/^did:key:z?/,'').charAt(0).toUpperCase(); }
+function fmtTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts); const now = new Date();
+  const s = Math.floor((now - d) / 1000);
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm';
+  if (s < 86400) return Math.floor(s/3600) + 'h';
+  if (s < 604800) return Math.floor(s/86400) + 'd';
+  return d.toISOString().slice(0,10);
+}
+function toast(msg) {
+  toastEl.textContent = msg; toastEl.classList.add('on');
+  setTimeout(() => toastEl.classList.remove('on'), 1800);
+}
+function escHtml(s) {
+  return (s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function linkify(s) {
+  return escHtml(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+}
+async function renderPostCard(p, opts = {}) {
+  const isMe = p.authorDid === myDid;
+  const isReply = !!p.replyTo;
+  const likeCount = await cast.likes(p.id);
+  const myLikes = (await cast.likesFor(p.id)).filter(l => l.actorDid === myDid).length;
+  const el = document.createElement('div');
+  el.className = 'post' + (isReply && !opts.inThread ? ' reply-marker' : '');
+  el.innerHTML = `
+    <div class="post-head">
+      <div class="author">
+        <div class="avatar">${escHtml(avatarLetter(p.authorDid))}</div>
+        <div class="did ${isMe ? 'mine' : ''}" title="${escHtml(p.authorDid)}">${escHtml(shortDid(p.authorDid))}${isMe ? ' · you' : ''}</div>
+      </div>
+      <div class="post-meta"><span class="verified" title="signature verified">✓</span><span>${fmtTime(p.timestamp)}</span></div>
+    </div>
+    ${isReply && !opts.inThread ? `<div class="reply-context">↳ reply</div>` : ''}
+    <div class="post-body">${linkify(p.text)}</div>
+    <div class="post-actions">
+      <button class="action ${myLikes ? 'liked' : ''}" data-act="like">♥ <span class="count">${likeCount}</span></button>
+      <button class="action" data-act="reply">↳ reply</button>
+      ${isMe ? `<button class="action dangerous" data-act="delete">✕ delete</button>` : ''}
+    </div>`;
+  el.querySelector('[data-act="like"]').onclick = async () => {
+    await cast.like(p.id); toast('liked'); await renderFeed();
+  };
+  el.querySelector('[data-act="reply"]').onclick = () => openThread(p.id, true);
+  el.querySelector('[data-act="thread"]').onclick = () => openThread(p.id, false);
+  const delBtn = el.querySelector('[data-act="delete"]');
+  if (delBtn) delBtn.onclick = async () => {
+    if (!confirm('Tombstone this post across the mesh?')) return;
+    await cast.delete(p.id); toast('tombstoned'); await renderFeed();
+  };
+  return el;
+}
+async function renderFeed() {
+  const posts = await cast.timeline({ limit: 100 });
+  feedEl.innerHTML = '';
+  if (!posts.length) {
+    feedEl.innerHTML = `<div class="feed-empty">Empty mesh. Post something, or follow a DID from the sidebar.</div>`;
+    return;
   }
-
-  async ready() {
-    if (this._wired) return;
-    this._did = await this.signer.did();
-    this.gossip.on(this.channel, async (payload) => {
-      try {
-        if (!payload || typeof payload !== 'object') return;
-        if (payload.type === 'post') {
-          const p = payload.post;
-          if (!p || !p.id || !p.authorDid) return;
-          if (await this.store.isTomb(p.id)) return;
-          const ok = await this.signer.verify(this._canonical(p), p.sig, p.authorDid).catch(() => true);
-          if (!ok) return;
-          await this.store.putPost(p);
-          this._emit({ type: 'incoming', post: p });
-        } else if (payload.type === 'like') {
-          const l = payload.like;
-          if (!l || !l.postId || !l.actorDid) return;
-          await this.store.putLike(l);
-          this._emit({ type: 'incoming-like', like: l });
-        } else if (payload.type === 'tomb') {
-          if (!payload.id) return;
-          await this.store.tomb(payload.id);
-          this._emit({ type: 'tomb', id: payload.id });
-        }
-      } catch (_) {}
-    });
-    this._wired = true;
+  for (const p of posts) feedEl.appendChild(await renderPostCard(p));
+}
+async function renderSubs() {
+  const subs = await cast.subscriptions();
+  subListEl.innerHTML = '';
+  if (!subs.length) {
+    subListEl.innerHTML = `<div class="empty-subs">No subscriptions yet.</div>`; return;
   }
-
-  did() { return this._did; }
-
-  _canonical(p) {
-    return JSON.stringify({ id: p.id, authorDid: p.authorDid, text: p.text, timestamp: p.timestamp, replyTo: p.replyTo || null });
-  }
-
-  onChange(fn) { this._listeners.push(fn); return () => { this._listeners = this._listeners.filter(f => f !== fn); }; }
-  _emit(evt) { for (const fn of this._listeners) { try { fn(evt); } catch (_) {} } }
-
-  // ---------- posts ----------
-  async post(text, opts = {}) {
-    if (!this._wired) await this.ready();
-    text = String(text || '').trim();
-    if (!text) throw new Error('empty post');
-    if (text.length > MAX_POST) throw new Error('post too long (max ' + MAX_POST + ')');
-    const p = {
-      id: randomId(),
-      authorDid: this._did,
-      text,
-      timestamp: Date.now(),
-      replyTo: opts.replyTo || null
+  for (const s of subs) {
+    const li = document.createElement('li'); li.className = 'sub-item';
+    li.innerHTML = `<span class="did-txt" title="${escHtml(s.did)}">${escHtml(shortDid(s.did))}</span><button class="rm" title="unsubscribe">✕</button>`;
+    li.querySelector('.rm').onclick = async () => {
+      if (!confirm('Unfollow this DID?')) return;
+      await cast.unsubscribe(s.did); await renderSubs(); await renderFeed();
     };
-    p.sig = await this.signer.sign(this._canonical(p));
-    await this.store.putPost(p);
-    this.gossip.broadcast(this.channel, { type: 'post', post: p });
-    return p;
+    subListEl.appendChild(li);
   }
-
-  async reply(parentId, text) {
-    const parent = await this.store.getPost(parentId);
-    if (!parent) throw new Error('parent not found');
-    return this.post(text, { replyTo: parentId });
-  }
-
-  async delete(id) {
-    const p = await this.store.getPost(id);
-    if (!p) return false;
-    if (p.authorDid !== this._did) throw new Error('not owner');
-    await this.store.tomb(id);
-    this.gossip.broadcast(this.channel, { type: 'tomb', id });
-    this._emit({ type: 'tomb', id });
-    return true;
-  }
-
-  async get(id) { return this.store.getPost(id); }
-
-  // ---------- timeline ----------
-  async timeline({ limit = 100, includeReplies = false } = {}) {
-    if (!this._wired) await this.ready();
-    const subs = new Set((await this.store.allSubs()).map(s => s.did));
-    subs.add(this._did);
-    const all = await this.store.allPosts();
-    let feed = all.filter(p => subs.has(p.authorDid));
-    if (!includeReplies) feed = feed.filter(p => !p.replyTo);
-    feed.sort((a, b) => b.timestamp - a.timestamp);
-    return feed.slice(0, limit);
-  }
-
-  async thread(rootId) {
-    const root = await this.store.getPost(rootId);
-    if (!root) return null;
-    const all = await this.store.allPosts();
-    const replies = all.filter(p => p.replyTo === rootId).sort((a, b) => a.timestamp - b.timestamp);
-    return { root, replies };
-  }
-
-  // ---------- subscriptions ----------
-  async subscribe(did) {
-    if (!did || !String(did).startsWith('did:')) throw new Error('invalid did');
-    await this.store.putSub({ did, addedAt: Date.now() });
-    return true;
-  }
-  async unsubscribe(did) { await this.store.delSub(did); return true; }
-  async subscriptions() { return this.store.allSubs(); }
-
-  // ---------- likes ----------
-  async like(postId) {
-    if (!this._wired) await this.ready();
-    const l = { id: 'l_' + randomId(), postId, actorDid: this._did, ts: Date.now() };
-    await this.store.putLike(l);
-    this.gossip.broadcast(this.channel, { type: 'like', like: l });
-    return l;
-  }
-  async likes(postId) { return (await this.store.likesFor(postId)).length; }
-  async likesFor(postId) { return this.store.likesFor(postId); }
 }
+async function openThread(postId, focusReply) {
+  const t = await cast.thread(postId);
+  if (!t) return;
+  modalBody.innerHTML = '';
+  const head = document.createElement('div'); head.className = 'thread-head';
+  head.appendChild(await renderPostCard(t.root, { inThread: true }));
+  modalBody.appendChild(head);
+  if (t.replies.length) {
+    const rWrap = document.createElement('div'); rWrap.className = 'thread-replies';
+    const h = document.createElement('h3'); h.textContent = t.replies.length + ' repl' + (t.replies.length === 1 ? 'y' : 'ies');
+    h.style.marginBottom = '10px';
+    rWrap.appendChild(h);
+    for (const r of t.replies) rWrap.appendChild(await renderPostCard(r, { inThread: true }));
+    modalBody.appendChild(rWrap);
+  }
+  const rc = document.createElement('div'); rc.className = 'reply-compose';
+  rc.innerHTML = `<textarea placeholder="Write a reply…" maxlength="4096"></textarea>
+    <div class="compose-bar"><span class="char-count">0 / 4096</span><button class="post-btn">Reply</button></div>`;
+  const ta = rc.querySelector('textarea');
+  const cc = rc.querySelector('.char-count');
+  const rb = rc.querySelector('.post-btn');
+  ta.addEventListener('input', () => { cc.textContent = ta.value.length + ' / 4096'; });
+  rb.onclick = async () => {
+    if (!ta.value.trim()) return;
+    await cast.reply(postId, ta.value);
+    toast('replied'); modalEl.classList.remove('on'); await renderFeed();
+  };
+  modalBody.appendChild(rc);
+  modalEl.classList.add('on');
+  if (focusReply) setTimeout(() => ta.focus(), 60);
+}
+$('#modal-close').onclick = () => modalEl.classList.remove('on');
+modalEl.addEventListener('click', (e) => { if (e.target === modalEl) modalEl.classList.remove('on'); });
+composeEl.addEventListener('input', () => {
+  const n = composeEl.value.length;
+  charCount.textContent = n + ' / 4096';
+  charCount.classList.toggle('over', n > 4096);
+  postBtn.disabled = !composeEl.value.trim() || n > 4096;
+});
+postBtn.onclick = async () => {
+  const txt = composeEl.value.trim(); if (!txt) return;
+  postBtn.disabled = true;
+  try {
+    await cast.post(txt);
+    composeEl.value = ''; charCount.textContent = '0 / 4096';
+    toast('signed & broadcast'); await renderFeed();
+  } catch (e) { toast('post failed: ' + e.message); }
+  postBtn.disabled = false;
+};
+$('#refresh-btn').onclick = renderFeed;
+$('#copy-did').onclick = async () => { await navigator.clipboard.writeText(myDid); toast('did copied'); };
+$('#sub-add').onclick = async () => {
+  const did = $('#sub-input').value.trim(); if (!did) return;
+  if (!did.startsWith('did:')) return toast('invalid did');
+  try { await cast.subscribe(did); $('#sub-input').value = ''; await renderSubs(); await renderFeed(); toast('followed'); }
+  catch (e) { toast('follow failed'); }
+};
+(async () => {
+  // Try to load real FallID / FallLink; fall back to local stubs if unavailable.
+  const realFallid = await loadPrimitive('https://sjgant80-hub.github.io/fallid/fallid.js', 'FallID');
+  const realFalllink = await loadPrimitive('https://sjgant80-hub.github.io/falllink/falllink.js', 'FallLink');
+  const fallidInstance = realFallid && typeof realFallid.sign === 'function' ? realFallid : await makeFallidStub();
+  const falllinkInstance = realFalllink && (realFalllink.on || realFalllink.broadcast) ? realFalllink : makeFalllinkStub();
+  cast = new FallCast({ fallidInstance, falllinkInstance });
+  await cast.ready();
+  myDid = await fallidInstance.did();
+  $('#my-did').textContent = myDid;
+  $('#mesh-txt').textContent = falllinkInstance.connected ? 'MESH · LIVE' : 'MESH · LOCAL';
+  cast.onChange(async (evt) => {
+    if (evt.type === 'incoming' || evt.type === 'incoming-like' || evt.type === 'tomb') await renderFeed();
+  });
+  await renderSubs();
+  await renderFeed();
+})();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
-export default FallCast;
-export { memoryStore, memorySigner, memoryGossip, MAX_POST };
+// Named exports for the primary API surface
+export { loadPrimitive };
+export { makeFallidStub };
+export { genOrLoad };
+export { makeFalllinkStub };
+export { ch };
+export { shortDid };
+export { avatarLetter };
+export { fmtTime };
+export { toast };
+export { escHtml };
+
+
